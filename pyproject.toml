@@ -46,6 +46,9 @@ polars = "^1.37.1"
 rapidfuzz = "^3.14.3"
 langextract = "^1.2.0"
 gradio = "^6.19.0"
+umap-learn = "^0.5.12"
+plotly = "^7.1.0"
+bertopic = "^0.17.4"
 
 [build-system]
 requires = ["poetry-core"]
