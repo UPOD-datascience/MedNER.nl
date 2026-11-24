@@ -1,0 +1,2 @@
+```bash 
+poetry run python scripts/sbert_training.py   --use-wandb   --wandb-project cardioner-sbert   --wandb-run-name medroberta-miriad-bi   --wandb-tag miriad   --wandb-tag nl   --wandb-tag biencoder   bi-encoder   --model-name=CLTL/MedRoBERTa.nl   --hf-dataset UMCU/MIRIAD4.4.nl   --dataset-split train   --text-col-1 question   --text-col-2 answer   --objective mnrl   --epochs 5   --batch-size 8  --learning-rate 1e-6   --output-dir ./output/medroberta-miriad --max-seq-length=512```
