@@ -22,7 +22,9 @@ For cosine score regression, add `--with-bin-sampling` to balance score ranges i
 
 ### MeSH document embedding regression
 
-`train_mesh_similarity.py embedding-regression` creates one target vector per document by averaging static embeddings for its MeSH descriptors, then trains a single-text encoder with vector MSE loss. The prepared JSONL rows contain `sample_id` (the source PMID), `text`, and `target_embedding`.
+`train_mesh_similarity.py embedding-regression` creates one target vector per document by averaging static embeddings for its MeSH terms, then trains a single-text encoder with a `tanh` projection and cosine-distance loss by default. The prepared JSONL rows contain `sample_id` (the source PMID), `text`, and `target_embedding`. Use `--projection-activation identity` for a linear projection, or `--embedding-loss mse` to compare against coordinate-wise MSE.
+
+Pass `--idf-weighting` to make the target average TF-IDF weighted: each term contributes `TF(term, document) × IDF(term)`, normalized by the sum of its weights. TF is the raw count in that document; IDF is smoothed as `1 + ln((N_train + 1) / (DF_train + 1))` and calculated only from training documents, then reused for dev/test. When the MeSH term list contains no repeats, TF is 1 for each term.
 
 This mode reads human-readable MeSH terms from `meta_mesh_terms` (override with `--terms-column`). Target generation is a separate preprocessing stage and can run on a GPU; encoder training can then run later without loading the target embedder:
 
@@ -41,7 +43,11 @@ poetry run python scripts/train_mesh_similarity.py embedding-regression --train-
   --output-dir output/mesh-embedding-regression
 ```
 
-The trained SentenceTransformer gets a linear projection layer automatically if its output size differs from the target vector dimension. `--min-ids` defaults to 1 for this mode.
+The trained SentenceTransformer gets a trainable projection to the target vector dimension. `--projection-activation` defaults to `tanh`; `identity` selects a linear projection. `--min-ids` defaults to 1 for this mode.
+
+All `sbert_training.py` modes and `train_mesh_similarity.py` accept `--gradient-accumulation-steps` (default `1`). Effective optimizer batch size is `--batch-size` multiplied by the accumulation steps. For in-batch-negative objectives such as MNRL, negatives are still limited to each forward microbatch; accumulation combines gradients but does not enlarge the in-batch negative pool.
+
+Use `--print-loss-steps N` to print the training loss every N optimizer steps without enabling W&B. It is available on all training modes; with gradient accumulation, the interval counts optimizer updates rather than microbatches.
 
 Example (`mnrl`):
 
@@ -131,9 +137,7 @@ The callback logs evaluation scores (`eval_score`) when the underlying `fit()` m
 
 ### Hugging Face token from `.env`
 
-`scripts/sbert_training.py` automatically loads `.env` (via `python-dotenv`).
-If `.env` contains `HF_TOKEN=...`, the script maps it to `HUGGINGFACE_HUB_TOKEN` at runtime,
-so dataset/model downloads use authenticated Hugging Face rate limits.
+`scripts/sbert_training.py` and `scripts/train_mesh_similarity.py` automatically load `.env` (via `python-dotenv`). If `.env` contains `HF_TOKEN=...`, both map it to `HUGGINGFACE_HUB_TOKEN` before dataset/model downloads, so the embedding-target preparation stage and encoder-training stage use authenticated Hugging Face access.
 
 Example `.env`:
 

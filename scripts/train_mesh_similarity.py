@@ -52,14 +52,16 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from importlib import import_module
 from pathlib import Path
 from typing import Any
 
 import polars as pl
+from dotenv import load_dotenv
 
 _mesh_generator = import_module(
     f"{__package__}.generate_IOU_training_set_mesh"
@@ -73,6 +75,15 @@ load_documents = _mesh_generator.load_documents
 prepare_documents = _mesh_generator.prepare_documents
 
 logger = logging.getLogger("train_mesh_similarity")
+
+
+def _load_hf_token() -> str | None:
+    load_dotenv()
+    hf_token = os.getenv("HF_TOKEN")
+    if hf_token:
+        os.environ["HUGGINGFACE_HUB_TOKEN"] = hf_token
+        return hf_token
+    return os.getenv("HUGGINGFACE_HUB_TOKEN")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -116,7 +127,11 @@ def _parser() -> argparse.ArgumentParser:
     pairs.add_argument("--similarity", choices=["jaccard", "dice", "overlap", "cosine", "tversky"], default="jaccard")
     pairs.add_argument("--tversky-alpha", type=float, default=0.5)
     pairs.add_argument("--tversky-beta", type=float, default=0.5)
-    pairs.add_argument("--idf-weighting", action="store_true")
+    pairs.add_argument(
+        "--idf-weighting",
+        action="store_true",
+        help="Use IDF for pair similarities, or TF-IDF weights for embedding-regression target averages",
+    )
     pairs.add_argument("--sampling", choices=["stratified", "top", "random"], default="stratified")
     pairs.add_argument("--n-bins", type=int, default=16)
     pairs.add_argument("--max-candidates", type=int, default=2000)
@@ -133,7 +148,7 @@ def _parser() -> argparse.ArgumentParser:
     target = parser.add_argument_group("document embedding regression")
     target.add_argument(
         "--target-embedder-name",
-        default="sentence-transformers/static-retrieval-mrl-en-v1",
+        default="sentence-transformers/average_word_embeddings_glove.840B.300d", #"sentence-transformers/static-retrieval-mrl-en-v1",
         help="SentenceTransformer used to encode each MeSH term for regression targets",
     )
     target.add_argument(
@@ -143,6 +158,18 @@ def _parser() -> argparse.ArgumentParser:
     )
     target.add_argument("--target-device", default=None, help="Device for the static target embedder")
     target.add_argument("--target-encode-batch-size", type=int, default=256)
+    target.add_argument(
+        "--projection-activation",
+        choices=["tanh", "identity"],
+        default="tanh",
+        help="Projection activation; identity gives a linear projection",
+    )
+    target.add_argument(
+        "--embedding-loss",
+        choices=["cosine", "mse"],
+        default="cosine",
+        help="Vector regression loss (cosine distance by default; MSE is available for comparison)",
+    )
 
     bi = parser.add_argument_group("bi-encoder labeling")
     bi.add_argument(
@@ -170,7 +197,19 @@ def _parser() -> argparse.ArgumentParser:
         "--batch-size",
         type=int,
         default=None,
-        help="Trainer batch size (defaults to 32 for bi-encoder and 16 for cross-encoder)",
+        help="Trainer microbatch size (defaults to 32 for bi-encoder and 16 for cross-encoder)",
+    )
+    train.add_argument(
+        "--gradient-accumulation-steps",
+        type=int,
+        default=1,
+        help="Microbatches per optimizer update; effective batch is batch-size times this value",
+    )
+    train.add_argument(
+        "--print-loss-steps",
+        type=int,
+        default=0,
+        help="Print loss every N optimizer steps; 0 disables local loss printing",
     )
     train.add_argument("--learning-rate", type=float, default=2e-5)
     train.add_argument("--warmup-ratio", type=float, default=0.1)
@@ -266,13 +305,19 @@ def _write_embedding_targets(
     df: Any,
     data_dir: Path,
     args: argparse.Namespace,
+    hf_token: str | None = None,
 ) -> tuple[Path, dict[str, int]]:
     """Write one document and its mean static MeSH-term vector per JSONL row."""
     import numpy as np
 
     data_dir.mkdir(parents=True, exist_ok=True)
-    docs, long = prepare_documents(
-        df.rename({"mesh_terms": "mesh_ids"}),
+    normalized_df = df.with_columns(
+        pl.col("mesh_terms")
+        .list.eval(pl.element().str.strip_chars())
+        .alias("mesh_terms")
+    )
+    docs, _ = prepare_documents(
+        normalized_df.rename({"mesh_terms": "mesh_ids"}),
         min_text_length=args.min_text_length,
         min_ids=args.min_ids,
         qualifier_mode="keep",
@@ -286,20 +331,54 @@ def _write_embedding_targets(
     split_table = assign_splits(docs["pmid"], split_fractions, args.split_salt)
     split_table.write_parquet(data_dir / "pmid_splits.parquet")
 
-    terms_by_pmid: dict[Any, list[str]] = defaultdict(list)
-    unique_terms: set[str] = set()
-    for pmid, mesh_term in long.select("pmid", "mesh_id").iter_rows():
-        term = str(mesh_term).strip()
-        if not term:
+    eligible_pmids = set(docs["pmid"].to_list())
+    term_counts_by_pmid: dict[Any, Counter[str]] = defaultdict(Counter)
+    for pmid, raw_terms in normalized_df.unique(
+        "pmid", keep="first", maintain_order=True
+    ).select("pmid", "mesh_terms").iter_rows():
+        if pmid not in eligible_pmids or raw_terms is None:
             continue
-        terms_by_pmid[pmid].append(term)
-        unique_terms.add(term)
+        for raw_term in raw_terms:
+            if raw_term is not None:
+                term = str(raw_term).strip()
+                if term:
+                    term_counts_by_pmid[pmid][term] += 1
+
+    unique_terms = {
+        term for term_counts in term_counts_by_pmid.values() for term in term_counts
+    }
     if not unique_terms:
         raise ValueError("No non-empty MeSH terms remain after filtering")
 
+    term_weights: dict[str, float] | None = None
+    if args.idf_weighting:
+        train_pmids = set(
+            split_table.filter(pl.col("split") == "train")["pmid"].to_list()
+        )
+        if not train_pmids:
+            raise ValueError("Cannot calculate MeSH term weights: the train split has no documents")
+        term_document_frequency: Counter[str] = Counter()
+        for pmid in train_pmids:
+            term_document_frequency.update(term_counts_by_pmid[pmid].keys())
+        train_doc_count = len(train_pmids)
+        term_weights = {
+            term: float(
+                np.log((train_doc_count + 1) / (term_document_frequency[term] + 1))
+                + 1.0
+            )
+            for term in unique_terms
+        }
+        logger.info(
+            "Using TF-IDF weights from %d training documents for %d MeSH terms",
+            train_doc_count,
+            len(term_weights),
+        )
+
     from sentence_transformers import SentenceTransformer
 
-    target_model = SentenceTransformer(args.target_embedder_name, device=args.target_device)
+    target_model = SentenceTransformer(
+        args.target_embedder_name, device=args.target_device, token=hf_token
+    )
     term_texts = sorted(unique_terms)
     term_vectors = target_model.encode(
         term_texts,
@@ -316,7 +395,10 @@ def _write_embedding_targets(
                 "target_embedder_name": args.target_embedder_name,
                 "target_dimension": target_dim,
                 "source_terms_column": args.terms_column,
-                "target_aggregation": "arithmetic_mean",
+                "target_aggregation": "tf_idf_weighted_mean" if args.idf_weighting else "tf_weighted_mean",
+                "term_frequency": "raw per-document term count",
+                "idf_weighting": args.idf_weighting,
+                "idf_formula": "1 + ln((train_document_count + 1) / (term_train_document_frequency + 1))" if args.idf_weighting else None,
             },
             ensure_ascii=False,
             indent=2,
@@ -324,6 +406,7 @@ def _write_embedding_targets(
         + "\n",
         encoding="utf-8",
     )
+
 
     docs_with_splits = docs.join(split_table, on="pmid", how="inner")
     counts: dict[str, int] = {}
@@ -335,10 +418,22 @@ def _write_embedding_targets(
         split_count = 0
         with path.open("w", encoding="utf-8") as f:
             for pmid, text in split_docs.select("pmid", "text").iter_rows():
-                vectors = [term_to_vector[t] for t in terms_by_pmid[pmid] if t in term_to_vector]
-                if not vectors:
+                doc_term_counts = term_counts_by_pmid[pmid]
+                doc_terms = [term for term in doc_term_counts if term in term_to_vector]
+                if not doc_terms:
                     continue
-                mean_vector = np.mean(np.stack(vectors), axis=0, dtype=np.float32)
+                vector_matrix = np.stack([term_to_vector[term] for term in doc_terms]).astype(
+                    np.float32, copy=False
+                )
+                weights = np.asarray(
+                    [
+                        doc_term_counts[term]
+                        * (term_weights[term] if term_weights is not None else 1.0)
+                        for term in doc_terms
+                    ],
+                    dtype=np.float32,
+                )
+                mean_vector = np.average(vector_matrix, axis=0, weights=weights)
                 f.write(
                     json.dumps(
                         {"sample_id": pmid, "text": text, "target_embedding": mean_vector.tolist()},
@@ -398,6 +493,8 @@ def _trainer_command(args: argparse.Namespace, train_file: Path) -> list[str]:
                 str(args.warmup_ratio),
             ]
         )
+        command.extend(["--projection-activation", args.projection_activation])
+        command.extend(["--embedding-loss", args.embedding_loss])
         if args.validate_token_ids:
             command.append("--validate-token-ids")
         if args.no_save_every_epoch:
@@ -430,6 +527,10 @@ def _trainer_command(args: argparse.Namespace, train_file: Path) -> list[str]:
                 str(args.warmup_ratio),
             ]
         )
+    command.extend(
+        ["--gradient-accumulation-steps", str(args.gradient_accumulation_steps)]
+    )
+    command.extend(["--print-loss-steps", str(args.print_loss_steps)])
     if args.use_amp:
         command.append("--use-amp")
 
@@ -455,6 +556,9 @@ def _trainer_command(args: argparse.Namespace, train_file: Path) -> list[str]:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args = _parser().parse_args()
+    hf_token = _load_hf_token()
+    if hf_token:
+        logger.info("Using Hugging Face authentication for dataset and model downloads")
 
     if args.prepare_only and args.train_only:
         raise ValueError("--prepare-only and --train-only cannot be used together")
@@ -470,6 +574,10 @@ def main() -> None:
         raise ValueError("--dev-fraction and --test-fraction must be >= 0 and sum to < 1.")
     if args.batch_size is not None and args.batch_size < 1:
         raise ValueError("--batch-size must be positive.")
+    if args.gradient_accumulation_steps < 1:
+        raise ValueError("--gradient-accumulation-steps must be at least 1")
+    if args.print_loss_steps < 0:
+        raise ValueError("--print-loss-steps must be non-negative")
     if args.target_encode_batch_size < 1:
         raise ValueError("--target-encode-batch-size must be positive.")
     if args.with_bin_sampling and args.mode == "embedding-regression":
@@ -503,8 +611,11 @@ def main() -> None:
                 text_column=args.text_column,
                 ids_column=None,
                 terms_column=args.terms_column,
+                hf_token=hf_token,
             )
-            train_file, target_counts = _write_embedding_targets(df, data_dir, args)
+            train_file, target_counts = _write_embedding_targets(
+                df, data_dir, args, hf_token=hf_token
+            )
             logger.info("Prepared static MeSH targets in %s: %s", data_dir, target_counts)
         elif not train_file.is_file():
             raise FileNotFoundError(f"Prepared training targets not found: {train_file}")
@@ -526,6 +637,7 @@ def main() -> None:
         id_column=args.id_column,
         text_column=args.text_column,
         ids_column=args.ids_column,
+        hf_token=hf_token,
     )
 
     split_fractions = {

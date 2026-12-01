@@ -145,6 +145,46 @@ def _setup_wandb(
     return run, _wandb_callback
 
 
+def _trainer_logging_kwargs(
+    args: argparse.Namespace,
+    optimizer_steps_per_epoch: int,
+    wandb_run: Any | None,
+) -> dict[str, Any]:
+    log_to_wandb = wandb_run is not None and args.wandb_loss_log_percent > 0
+    should_log = args.print_loss_steps > 0 or log_to_wandb
+    logging_steps = args.print_loss_steps or max(
+        1,
+        math.ceil(
+            optimizer_steps_per_epoch * args.wandb_loss_log_percent / 100
+        ),
+    )
+    return {
+        "report_to": ["wandb"] if log_to_wandb else "none",
+        "logging_strategy": "steps" if should_log else "no",
+        "logging_steps": logging_steps,
+    }
+
+
+class _ConsoleLossLoggerWrapper(nn.Module):
+    def __init__(self, loss_module: nn.Module, log_every_steps: int, mode: str):
+        super().__init__()
+        self.loss_module = loss_module
+        self.log_every_steps = log_every_steps
+        self.mode = mode
+        self.global_step = 0
+
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        loss = self.loss_module(*args, **kwargs)
+        self.global_step += 1
+        if self.global_step % self.log_every_steps == 0:
+            print(
+                f"train/{self.mode}/loss step={self.global_step} "
+                f"loss={float(loss.detach().item()):.6f}",
+                flush=True,
+            )
+        return loss
+
+
 class _WandbLossLoggerWrapper(nn.Module):
     def __init__(
         self,
@@ -288,6 +328,17 @@ def _build_bi_examples(
             examples.append(InputExample(texts=[s1, s2]))
 
     return examples
+
+
+def _examples_to_dataset(examples: list[InputExample], include_labels: bool) -> Dataset:
+    texts = [cast(list[str], example.texts) for example in examples]
+    data: dict[str, Any] = {
+        f"sentence_{index}": [row[index] for row in texts]
+        for index in range(len(texts[0]))
+    }
+    if include_labels:
+        data["label"] = [example.label for example in examples]
+    return Dataset.from_dict(data)
 
 
 def _build_cross_examples(
@@ -517,34 +568,40 @@ def _train_bi_encoder(args: argparse.Namespace, hf_token: str | None = None) -> 
     }
     wandb_run, wandb_callback = _setup_wandb(args, mode="bi-encoder", config=wandb_config)
 
-    if args.with_bin_sampling:
+    if args.with_bin_sampling or args.gradient_accumulation_steps > 1:
         from sentence_transformers import SentenceTransformerTrainer, SentenceTransformerTrainingArguments
 
-        example_texts = [cast(list[str], example.texts) for example in train_examples]
-        train_dataset = Dataset.from_dict(
-            {
-                "sentence_0": [texts[0] for texts in example_texts],
-                "sentence_1": [texts[1] for texts in example_texts],
-                "label": [float(example.label) for example in train_examples],
-            }
+        train_dataset = _examples_to_dataset(
+            train_examples, include_labels=args.objective != "mnrl"
         )
-        log_training = wandb_run is not None and args.wandb_loss_log_percent > 0
+        optimizer_steps_per_epoch = math.ceil(
+            steps_per_epoch / args.gradient_accumulation_steps
+        )
+        trainer_kwargs = _trainer_logging_kwargs(
+            args, optimizer_steps_per_epoch, wandb_run
+        )
+        if args.with_bin_sampling:
+            trainer_kwargs["batch_sampler"] = partial(
+                ScoreBinBatchSampler, num_bins=args.score_n_bins
+            )
         trainer_args = SentenceTransformerTrainingArguments(
             output_dir=checkpoint_path if args.save_every_epoch else args.output_dir,
             per_device_train_batch_size=args.batch_size,
+            gradient_accumulation_steps=args.gradient_accumulation_steps,
             num_train_epochs=args.epochs,
             learning_rate=args.learning_rate,
-            warmup_steps=warmup_steps,
+            warmup_steps=math.ceil(
+                optimizer_steps_per_epoch * args.epochs * args.warmup_ratio
+            ),
             weight_decay=0.01,
             fp16=args.use_amp,
             save_strategy="epoch" if args.save_every_epoch else "no",
             seed=args.seed,
-            batch_sampler=partial(ScoreBinBatchSampler, num_bins=args.score_n_bins),
-            report_to=["wandb"] if log_training else "none",
-            logging_strategy="steps" if log_training else "no",
-            logging_steps=max(1, math.ceil(steps_per_epoch * args.wandb_loss_log_percent / 100)),
+            **trainer_kwargs,
         )
-        trainer = SentenceTransformerTrainer(model=model, args=trainer_args, train_dataset=train_dataset, loss=train_loss)
+        trainer = SentenceTransformerTrainer(
+            model=model, args=trainer_args, train_dataset=train_dataset, loss=train_loss
+        )
         try:
             trainer.train()
             model.save(args.output_dir)
@@ -561,6 +618,10 @@ def _train_bi_encoder(args: argparse.Namespace, hf_token: str | None = None) -> 
             steps_per_epoch=steps_per_epoch,
             log_every_percent=args.wandb_loss_log_percent,
             mode="bi-encoder",
+        )
+    if args.print_loss_steps > 0:
+        train_loss = _ConsoleLossLoggerWrapper(
+            train_loss, args.print_loss_steps, mode="bi-encoder"
         )
 
     fit_kwargs: dict[str, Any] = {
@@ -589,11 +650,12 @@ def _train_bi_encoder(args: argparse.Namespace, hf_token: str | None = None) -> 
 
 
 class _EmbeddingRegressionLoss(nn.Module):
-    """Regress a single text embedding to a dense vector stored in InputExample.label."""
+    """Compare a single-text embedding with its dense target vector."""
 
-    def __init__(self, model: SentenceTransformer):
+    def __init__(self, model: SentenceTransformer, objective: str = "cosine"):
         super().__init__()
         self.model = model
+        self.objective = objective
 
     def forward(self, sentence_features: list[dict[str, torch.Tensor]], labels: torch.Tensor) -> torch.Tensor:
         predicted = self.model(sentence_features[0])["sentence_embedding"]
@@ -602,6 +664,10 @@ class _EmbeddingRegressionLoss(nn.Module):
             raise ValueError(
                 f"Target vectors have shape {tuple(targets.shape)}, encoder outputs have shape {tuple(predicted.shape)}"
             )
+        if self.objective == "cosine":
+            return 1.0 - torch.nn.functional.cosine_similarity(
+                predicted, targets, dim=-1
+            ).mean()
         return torch.nn.functional.mse_loss(predicted, targets)
 
 
@@ -657,18 +723,21 @@ def _train_embedding_regression(args: argparse.Namespace, hf_token: str | None =
     source_dimension = model.get_sentence_embedding_dimension()
     if source_dimension is None:
         raise ValueError("Could not determine the encoder's sentence embedding dimension")
-    if source_dimension != target_dimension:
-        model.add_module(
-            "target_projection",
-            models.Dense(
-                in_features=source_dimension,
-                out_features=target_dimension,
-                activation_function=nn.Identity(),
-            ),
-        )
-        print(
-            f"Added linear projection: {source_dimension} -> {target_dimension} dimensions"
-        )
+    projection_activation = (
+        nn.Tanh() if args.projection_activation == "tanh" else nn.Identity()
+    )
+    model.add_module(
+        "target_projection",
+        models.Dense(
+            in_features=source_dimension,
+            out_features=target_dimension,
+            activation_function=projection_activation,
+        ),
+    )
+    print(
+        f"Added {args.projection_activation} projection: "
+        f"{source_dimension} -> {target_dimension} dimensions"
+    )
 
     if args.validate_token_ids:
         vocab_size = _get_model_vocab_size(model)
@@ -684,7 +753,7 @@ def _train_embedding_regression(args: argparse.Namespace, hf_token: str | None =
                 sample_size=args.token_check_samples,
             )
 
-    train_loss = _EmbeddingRegressionLoss(model)
+    train_loss = _EmbeddingRegressionLoss(model, objective=args.embedding_loss)
     train_dataloader = DataLoader(cast(Any, train_examples), shuffle=True, batch_size=args.batch_size)
     steps_per_epoch = math.ceil(len(train_examples) / args.batch_size)
     warmup_steps = math.ceil(steps_per_epoch * args.epochs * args.warmup_ratio)
@@ -695,7 +764,8 @@ def _train_embedding_regression(args: argparse.Namespace, hf_token: str | None =
         "dataset_source": args.train_file,
         "train_examples": len(train_examples),
         "target_dimension": target_dimension,
-        "objective": "mean_squared_error",
+        "projection_activation": args.projection_activation,
+        "objective": args.embedding_loss,
         "text_col": args.text_col,
         "target_col": args.target_col,
         "max_seq_length": args.max_seq_length,
@@ -709,6 +779,42 @@ def _train_embedding_regression(args: argparse.Namespace, hf_token: str | None =
     wandb_run, wandb_callback = _setup_wandb(
         args, mode="embedding-regression", config=wandb_config
     )
+    if args.gradient_accumulation_steps > 1:
+        from sentence_transformers import SentenceTransformerTrainer, SentenceTransformerTrainingArguments
+
+        train_dataset = _examples_to_dataset(train_examples, include_labels=True)
+        optimizer_steps_per_epoch = math.ceil(
+            steps_per_epoch / args.gradient_accumulation_steps
+        )
+        logging_kwargs = _trainer_logging_kwargs(
+            args, optimizer_steps_per_epoch, wandb_run
+        )
+        trainer_args = SentenceTransformerTrainingArguments(
+            output_dir=checkpoint_path if args.save_every_epoch else args.output_dir,
+            per_device_train_batch_size=args.batch_size,
+            gradient_accumulation_steps=args.gradient_accumulation_steps,
+            num_train_epochs=args.epochs,
+            learning_rate=args.learning_rate,
+            warmup_steps=math.ceil(
+                optimizer_steps_per_epoch * args.epochs * args.warmup_ratio
+            ),
+            weight_decay=0.01,
+            fp16=args.use_amp,
+            save_strategy="epoch" if args.save_every_epoch else "no",
+            seed=args.seed,
+            **logging_kwargs,
+        )
+        trainer = SentenceTransformerTrainer(
+            model=model, args=trainer_args, train_dataset=train_dataset, loss=train_loss
+        )
+        try:
+            trainer.train()
+            model.save(args.output_dir)
+        finally:
+            if wandb_run is not None:
+                wandb_run.finish()
+        return
+
     if wandb_run is not None and args.wandb_loss_log_percent > 0:
         train_loss = _WandbLossLoggerWrapper(
             loss_module=train_loss,
@@ -716,6 +822,10 @@ def _train_embedding_regression(args: argparse.Namespace, hf_token: str | None =
             steps_per_epoch=steps_per_epoch,
             log_every_percent=args.wandb_loss_log_percent,
             mode="embedding-regression",
+        )
+    if args.print_loss_steps > 0:
+        train_loss = _ConsoleLossLoggerWrapper(
+            train_loss, args.print_loss_steps, mode="embedding-regression"
         )
 
     fit_kwargs: dict[str, Any] = {
@@ -833,6 +943,47 @@ def _train_sparse_encoder(args: argparse.Namespace, hf_token: str | None = None)
     }
     wandb_run, wandb_callback = _setup_wandb(args, mode="sparse-encoder", config=wandb_config)
 
+    if args.gradient_accumulation_steps > 1:
+        from sentence_transformers.sparse_encoder import (
+            SparseEncoderTrainer,
+            SparseEncoderTrainingArguments,
+        )
+
+        train_dataset = _examples_to_dataset(
+            train_examples, include_labels=args.objective == "cosine"
+        )
+        optimizer_steps_per_epoch = math.ceil(
+            steps_per_epoch / args.gradient_accumulation_steps
+        )
+        logging_kwargs = _trainer_logging_kwargs(
+            args, optimizer_steps_per_epoch, wandb_run
+        )
+        trainer_args = SparseEncoderTrainingArguments(
+            output_dir=checkpoint_path if args.save_every_epoch else args.output_dir,
+            per_device_train_batch_size=args.batch_size,
+            gradient_accumulation_steps=args.gradient_accumulation_steps,
+            num_train_epochs=args.epochs,
+            learning_rate=args.learning_rate,
+            warmup_steps=math.ceil(
+                optimizer_steps_per_epoch * args.epochs * args.warmup_ratio
+            ),
+            weight_decay=0.01,
+            fp16=args.use_amp,
+            save_strategy="epoch" if args.save_every_epoch else "no",
+            seed=args.seed,
+            **logging_kwargs,
+        )
+        trainer = SparseEncoderTrainer(
+            model=model, args=trainer_args, train_dataset=train_dataset, loss=train_loss
+        )
+        try:
+            trainer.train()
+            model.save(args.output_dir)
+        finally:
+            if wandb_run is not None:
+                wandb_run.finish()
+        return
+
     if wandb_run is not None and args.wandb_loss_log_percent > 0:
         train_loss = _WandbLossLoggerWrapper(
             loss_module=train_loss,
@@ -840,6 +991,10 @@ def _train_sparse_encoder(args: argparse.Namespace, hf_token: str | None = None)
             steps_per_epoch=steps_per_epoch,
             log_every_percent=args.wandb_loss_log_percent,
             mode="sparse-encoder",
+        )
+    if args.print_loss_steps > 0:
+        train_loss = _ConsoleLossLoggerWrapper(
+            train_loss, args.print_loss_steps, mode="sparse-encoder"
         )
 
     fit_kwargs: dict[str, Any] = {
@@ -939,32 +1094,34 @@ def _train_cross_encoder(args: argparse.Namespace, hf_token: str | None = None) 
     }
     wandb_run, wandb_callback = _setup_wandb(args, mode="cross-encoder", config=wandb_config)
 
-    if args.with_bin_sampling:
+    if args.with_bin_sampling or args.gradient_accumulation_steps > 1:
         from sentence_transformers.cross_encoder import CrossEncoderTrainer, CrossEncoderTrainingArguments
 
-        example_texts = [cast(list[str], example.texts) for example in train_examples]
-        train_dataset = Dataset.from_dict(
-            {
-                "sentence_0": [texts[0] for texts in example_texts],
-                "sentence_1": [texts[1] for texts in example_texts],
-                "label": [float(example.label) for example in train_examples],
-            }
+        train_dataset = _examples_to_dataset(train_examples, include_labels=True)
+        optimizer_steps_per_epoch = math.ceil(
+            steps_per_epoch / args.gradient_accumulation_steps
         )
-        log_training = wandb_run is not None and args.wandb_loss_log_percent > 0
+        trainer_kwargs = _trainer_logging_kwargs(
+            args, optimizer_steps_per_epoch, wandb_run
+        )
+        if args.with_bin_sampling:
+            trainer_kwargs["batch_sampler"] = partial(
+                ScoreBinBatchSampler, num_bins=args.score_n_bins
+            )
         trainer_args = CrossEncoderTrainingArguments(
             output_dir=args.output_dir,
             per_device_train_batch_size=args.batch_size,
+            gradient_accumulation_steps=args.gradient_accumulation_steps,
             num_train_epochs=args.epochs,
             learning_rate=args.learning_rate,
-            warmup_steps=warmup_steps,
+            warmup_steps=math.ceil(
+                optimizer_steps_per_epoch * args.epochs * args.warmup_ratio
+            ),
             weight_decay=0.01,
             fp16=args.use_amp,
             save_strategy="no",
             seed=args.seed,
-            batch_sampler=partial(ScoreBinBatchSampler, num_bins=args.score_n_bins),
-            report_to=["wandb"] if log_training else "none",
-            logging_strategy="steps" if log_training else "no",
-            logging_steps=max(1, math.ceil(steps_per_epoch * args.wandb_loss_log_percent / 100)),
+            **trainer_kwargs,
         )
         trainer = CrossEncoderTrainer(model=model, args=trainer_args, train_dataset=train_dataset)
         try:
@@ -985,18 +1142,27 @@ def _train_cross_encoder(args: argparse.Namespace, hf_token: str | None = None) 
         "show_progress_bar": True,
         "use_amp": args.use_amp,
     }
-    if wandb_run is not None and args.wandb_loss_log_percent > 0:
+    should_track_loss = args.print_loss_steps > 0 or (
+        wandb_run is not None and args.wandb_loss_log_percent > 0
+    )
+    if should_track_loss:
         if args.num_labels == 1:
-            base_loss: nn.Module = nn.BCEWithLogitsLoss()
+            loss_fct: nn.Module = nn.BCEWithLogitsLoss()
         else:
-            base_loss = nn.CrossEntropyLoss()
-        fit_kwargs["loss_fct"] = _WandbLossLoggerWrapper(
-            loss_module=base_loss,
-            wandb_run=wandb_run,
-            steps_per_epoch=len(train_dataloader),
-            log_every_percent=args.wandb_loss_log_percent,
-            mode="cross-encoder",
-        )
+            loss_fct = nn.CrossEntropyLoss()
+        if wandb_run is not None and args.wandb_loss_log_percent > 0:
+            loss_fct = _WandbLossLoggerWrapper(
+                loss_module=loss_fct,
+                wandb_run=wandb_run,
+                steps_per_epoch=len(train_dataloader),
+                log_every_percent=args.wandb_loss_log_percent,
+                mode="cross-encoder",
+            )
+        if args.print_loss_steps > 0:
+            loss_fct = _ConsoleLossLoggerWrapper(
+                loss_fct, args.print_loss_steps, mode="cross-encoder"
+            )
+        fit_kwargs["loss_fct"] = loss_fct
 
     if wandb_callback is not None:
         if _supports_kwarg(model.fit, "callback"):
@@ -1085,6 +1251,18 @@ def _build_parser() -> argparse.ArgumentParser:
     bi.add_argument("--epochs", type=int, default=1)
     bi.add_argument("--batch-size", type=int, default=32)
     bi.add_argument(
+        "--gradient-accumulation-steps",
+        type=int,
+        default=1,
+        help="Microbatches per optimizer update; effective batch is batch-size times this value",
+    )
+    bi.add_argument(
+        "--print-loss-steps",
+        type=int,
+        default=0,
+        help="Print loss every N optimizer steps; 0 disables local loss printing",
+    )
+    bi.add_argument(
         "--with-bin-sampling",
         action="store_true",
         help="For cosine only: balance each batch across score bins",
@@ -1108,6 +1286,18 @@ def _build_parser() -> argparse.ArgumentParser:
     embedding.add_argument("--train-file", required=True, help="JSON/JSONL file with text and target vector columns")
     embedding.add_argument("--text-col", default="text", help="Document text column")
     embedding.add_argument("--target-col", default="target_embedding", help="Dense target vector column")
+    embedding.add_argument(
+        "--projection-activation",
+        choices=["tanh", "identity"],
+        default="tanh",
+        help="Projection activation; identity gives a linear projection",
+    )
+    embedding.add_argument(
+        "--embedding-loss",
+        choices=["cosine", "mse"],
+        default="cosine",
+        help="Vector regression loss (cosine distance by default; MSE is available for comparison)",
+    )
     embedding.add_argument("--output-dir", required=True, help="Output directory for saved model")
     embedding.add_argument("--max-seq-length", type=int, default=512)
     embedding.add_argument(
@@ -1124,6 +1314,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     embedding.add_argument("--epochs", type=int, default=1)
     embedding.add_argument("--batch-size", type=int, default=32)
+    embedding.add_argument("--gradient-accumulation-steps", type=int, default=1)
+    embedding.add_argument("--print-loss-steps", type=int, default=0)
     embedding.add_argument("--learning-rate", type=float, default=2e-5)
     embedding.add_argument("--warmup-ratio", type=float, default=0.1)
     embedding.add_argument("--use-amp", action="store_true")
@@ -1183,6 +1375,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sparse.add_argument("--epochs", type=int, default=1)
     sparse.add_argument("--batch-size", type=int, default=8)
+    sparse.add_argument("--gradient-accumulation-steps", type=int, default=1)
+    sparse.add_argument("--print-loss-steps", type=int, default=0)
     sparse.add_argument("--learning-rate", type=float, default=2e-5)
     sparse.add_argument("--warmup-ratio", type=float, default=0.1)
     sparse.add_argument("--use-amp", action="store_true", help="Enable mixed precision")
@@ -1208,6 +1402,8 @@ def _build_parser() -> argparse.ArgumentParser:
     cross.add_argument("--output-dir", required=True, help="Output directory for saved model")
     cross.add_argument("--epochs", type=int, default=1)
     cross.add_argument("--batch-size", type=int, default=16)
+    cross.add_argument("--gradient-accumulation-steps", type=int, default=1)
+    cross.add_argument("--print-loss-steps", type=int, default=0)
     cross.add_argument(
         "--with-bin-sampling",
         action="store_true",
@@ -1235,6 +1431,11 @@ def main() -> None:
         print(f"Using Hugging Face auth token from {token_source} for dataset/model downloads.")
     else:
         print("No HF token found in env/.env. Will rely on public access or local cached credentials.")
+
+    if args.gradient_accumulation_steps < 1:
+        raise ValueError("--gradient-accumulation-steps must be at least 1")
+    if args.print_loss_steps < 0:
+        raise ValueError("--print-loss-steps must be non-negative")
 
     _set_seed(args.seed)
 

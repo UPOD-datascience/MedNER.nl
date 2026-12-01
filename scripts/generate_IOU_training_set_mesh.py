@@ -85,6 +85,7 @@ def load_documents(
     text_column: str = "text",
     ids_column: str | None = "meta_mesh_ids",
     terms_column: str | None = None,
+    hf_token: str | None = None,
 ) -> pl.DataFrame:
     """Load document text plus optional MeSH id and/or term lists."""
     columns = [id_column, text_column]
@@ -101,9 +102,11 @@ def load_documents(
 
         logger.info("Loading HF dataset: %s [%s]", hf_dataset, hf_split)
         try:
-            ds = load_dataset(hf_dataset, split=hf_split, columns=columns)
+            ds = load_dataset(
+                hf_dataset, split=hf_split, columns=columns, token=hf_token
+            )
         except (TypeError, ValueError):
-            ds = load_dataset(hf_dataset, split=hf_split).select_columns(columns)
+            ds = load_dataset(hf_dataset, split=hf_split, token=hf_token).select_columns(columns)
         df = pl.from_arrow(ds.data.table).select(columns)
 
     rename = {id_column: "pmid", text_column: "text"}
